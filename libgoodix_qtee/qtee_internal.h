@@ -395,6 +395,7 @@ struct qtee_ctx {
 	_Atomic uint32_t gpfs_calls;
 	_Atomic uint32_t time_calls;
 	_Atomic uint32_t rpmb_calls;
+	_Atomic uint32_t cal_save_count;
 };
 
 /* Logging helper */

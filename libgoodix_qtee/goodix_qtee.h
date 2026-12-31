@@ -111,6 +111,23 @@ int goodix_qtee_open(const goodix_qtee_config_t *cfg, goodix_qtee_t **out);
 /* Cleanly exit TA, unload, stop listeners, and close device fds. */
 void goodix_qtee_close(goodix_qtee_t *ctx);
 
+/*
+ * Put the sensor and TA into low-power idle (GF_MODE_SLEEP) without closing
+ * /dev/goodix_fp or unloading goodixfp64. Flushes any deferred
+ * GF_CMD_AUTHENTICATE_FINISH, services pending IRQs, cancels any active
+ * operation, disables the fingerprint module, and masks /dev/goodix_fp IRQ
+ * delivery so power-button presses while unlocked produce zero spurious IRQs
+ * while preserving the loaded TA and calibrated FDT/image baselines.
+ */
+int goodix_qtee_suspend_idle(goodix_qtee_t *ctx);
+
+/*
+ * Wake the sensor and TA after goodix_qtee_suspend_idle(), re-enabling IRQ
+ * delivery, restoring active mode, and servicing pending IRQs without
+ * re-running GF_CMD_INIT_FINISHED.
+ */
+int goodix_qtee_resume_active(goodix_qtee_t *ctx);
+
 /* Copy cached sensor/TA metadata populated during open(). */
 int goodix_qtee_get_info(goodix_qtee_t *ctx, goodix_qtee_info_t *info);
 

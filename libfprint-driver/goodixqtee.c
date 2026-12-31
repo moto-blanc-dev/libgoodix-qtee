@@ -45,6 +45,7 @@ struct _FpiDeviceGoodixQtee
   goodix_qtee_t     *qtee;
   goodix_qtee_info_t info;
   gboolean           info_valid;
+  gboolean           needs_reopen;
   gchar             *fp_dev_path;
   gint               nr_enroll_stages;
 };
@@ -166,6 +167,31 @@ goodixqtee_status_to_gerror (int status, int32_t ta_errno, const char *op)
     }
 }
 
+static gboolean
+goodixqtee_is_fatal_error (int status, int32_t ta_errno)
+{
+  return status == GOODIX_QTEE_ERR_TEE ||
+         status == GOODIX_QTEE_ERR_IO ||
+         status == GOODIX_QTEE_ERR_HW_BROKEN ||
+         status == GOODIX_QTEE_ERR_NOMEM ||
+         (status == GOODIX_QTEE_ERR_TA && ta_errno == 1001);
+}
+
+static void
+goodixqtee_maybe_mark_reopen (FpiDeviceGoodixQtee *self,
+                              int                  status,
+                              int32_t              ta_errno)
+{
+  if (goodixqtee_is_fatal_error (status, ta_errno))
+    {
+      fp_warn ("Marking Goodix QTEE session for reopen after fatal error rc=%d ta=%d",
+               status, ta_errno);
+      g_mutex_lock (&self->lock);
+      self->needs_reopen = TRUE;
+      g_mutex_unlock (&self->lock);
+    }
+}
+
 static void
 goodixqtee_init_config (FpiDeviceGoodixQtee  *self,
                         goodix_qtee_config_t *cfg)
@@ -239,7 +265,7 @@ dev_probe (FpDevice *dev)
 }
 
 /* =========================================================================
- * Open / Close
+ * Open / Close (persistent warm TA lifecycle across Claim/Release)
  * ========================================================================= */
 typedef struct
 {
@@ -247,6 +273,8 @@ typedef struct
   gchar               *fp_dev_copy;
   goodix_qtee_t       *qtee;
   goodix_qtee_info_t   info;
+  gboolean             needs_reopen;
+  gboolean             warm_resumed;
   int                  rc;
   int32_t              ta_errno;
 } OpenTaskData;
@@ -270,6 +298,33 @@ open_thread_func (GTask        *task,
 {
   OpenTaskData *td = task_data;
 
+  if (td->qtee != NULL)
+    {
+      if (!td->needs_reopen)
+        {
+          td->rc = goodix_qtee_resume_active (td->qtee);
+          if (td->rc == GOODIX_QTEE_OK)
+            {
+              (void) goodix_qtee_get_info (td->qtee, &td->info);
+              td->warm_resumed = TRUE;
+              g_task_return_boolean (task, TRUE);
+              return;
+            }
+
+          td->ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
+          fp_warn ("goodix_qtee_resume_active failed: rc=%d (%s) ta=%d (%s); reopening TA",
+                   td->rc, goodix_qtee_strerror (td->rc),
+                   td->ta_errno, goodix_qtee_ta_strerror (td->ta_errno));
+          g_clear_pointer (&td->qtee, goodix_qtee_close);
+          td->ta_errno = 0;
+        }
+      else
+        {
+          fp_info ("Recycling persistent Goodix QTEE session (needs_reopen)");
+          g_clear_pointer (&td->qtee, goodix_qtee_close);
+        }
+    }
+
   for (int attempt = 0; attempt < 2; attempt++)
     {
       g_clear_pointer (&td->qtee, goodix_qtee_close);
@@ -280,8 +335,7 @@ open_thread_func (GTask        *task,
           break;
         }
       if (attempt == 0 &&
-          (td->rc == GOODIX_QTEE_ERR_BUSY ||
-           td->rc == GOODIX_QTEE_ERR_TEE ||
+          (td->rc == GOODIX_QTEE_ERR_TEE ||
            td->rc == GOODIX_QTEE_ERR_IO))
         {
           fp_warn ("goodix_qtee_open attempt 1 failed (rc=%d %s); retrying in 100ms",
@@ -314,20 +368,29 @@ open_task_done (GObject      *source_object,
     }
 
   g_mutex_lock (&self->lock);
+  g_clear_pointer (&self->qtee, goodix_qtee_close);
   self->qtee = g_steal_pointer (&td->qtee);
   self->info = td->info;
   self->info_valid = TRUE;
+  self->needs_reopen = FALSE;
   g_mutex_unlock (&self->lock);
 
   self->nr_enroll_stages = goodixqtee_clamp_enroll_stages (td->info.max_enroll_stages);
   fpi_device_set_nr_enroll_stages (dev, self->nr_enroll_stages);
 
-  fp_info ("Opened %s (chip_type=0x%x, ta=%s, stages=%d, max_fingers=%u)",
-           td->info.chip_name[0] ? td->info.chip_name : "goodixfp64",
-           td->info.chip_type,
-           td->info.ta_version,
-           self->nr_enroll_stages,
-           td->info.max_fingers);
+  if (td->warm_resumed)
+    {
+      fp_dbg ("Resumed warm Goodix QTEE session (chip_type=0x%x)", td->info.chip_type);
+    }
+  else
+    {
+      fp_info ("Opened %s (chip_type=0x%x, ta=%s, stages=%d, max_fingers=%u)",
+               td->info.chip_name[0] ? td->info.chip_name : "goodixfp64",
+               td->info.chip_type,
+               td->info.ta_version,
+               self->nr_enroll_stages,
+               td->info.max_fingers);
+    }
 
   fpi_device_open_complete (dev, NULL);
 }
@@ -340,6 +403,12 @@ dev_open (FpDevice *dev)
   g_autoptr(GTask) task = NULL;
 
   td = g_new0 (OpenTaskData, 1);
+  g_mutex_lock (&self->lock);
+  td->qtee = g_steal_pointer (&self->qtee);
+  td->needs_reopen = self->needs_reopen;
+  self->needs_reopen = FALSE;
+  g_mutex_unlock (&self->lock);
+
   td->fp_dev_copy = g_strdup (self->fp_dev_path ? self->fp_dev_path : GOODIX_QTEE_DEFAULT_FP_DEV);
   goodixqtee_init_config (self, &td->cfg);
   td->cfg.fp_dev = td->fp_dev_copy;
@@ -352,7 +421,18 @@ dev_open (FpDevice *dev)
 typedef struct
 {
   goodix_qtee_t *qtee;
+  gboolean       force_close;
 } CloseTaskData;
+
+static void
+close_task_data_free (gpointer p)
+{
+  CloseTaskData *td = p;
+
+  if (td->qtee)
+    goodix_qtee_close (td->qtee);
+  g_free (td);
+}
 
 static void
 close_thread_func (GTask        *task,
@@ -364,18 +444,43 @@ close_thread_func (GTask        *task,
 
   if (td->qtee)
     {
-      goodix_qtee_close (td->qtee);
-      td->qtee = NULL;
+      if (td->force_close)
+        {
+          fp_info ("Closing Goodix QTEE session cleanly (needs_reopen)");
+          g_clear_pointer (&td->qtee, goodix_qtee_close);
+        }
+      else
+        {
+          int rc = goodix_qtee_suspend_idle (td->qtee);
+          if (rc != GOODIX_QTEE_OK)
+            {
+              fp_warn ("goodix_qtee_suspend_idle failed: rc=%d (%s); closing TA session",
+                       rc, goodix_qtee_strerror (rc));
+              g_clear_pointer (&td->qtee, goodix_qtee_close);
+            }
+        }
     }
   g_task_return_boolean (task, TRUE);
 }
 
 static void
 close_task_done (GObject      *source_object,
-                 GAsyncResult *res G_GNUC_UNUSED,
+                 GAsyncResult *res,
                  gpointer      user_data G_GNUC_UNUSED)
 {
-  fpi_device_close_complete (FP_DEVICE (source_object), NULL);
+  FpDevice *dev = FP_DEVICE (source_object);
+  FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (dev);
+  CloseTaskData *td = g_task_get_task_data (G_TASK (res));
+
+  if (td->qtee)
+    {
+      g_mutex_lock (&self->lock);
+      g_clear_pointer (&self->qtee, goodix_qtee_close);
+      self->qtee = g_steal_pointer (&td->qtee);
+      g_mutex_unlock (&self->lock);
+    }
+
+  fpi_device_close_complete (dev, NULL);
 }
 
 static void
@@ -388,10 +493,12 @@ dev_close (FpDevice *dev)
   td = g_new0 (CloseTaskData, 1);
   g_mutex_lock (&self->lock);
   td->qtee = g_steal_pointer (&self->qtee);
+  td->force_close = self->needs_reopen;
+  self->needs_reopen = FALSE;
   g_mutex_unlock (&self->lock);
 
   task = g_task_new (dev, NULL, close_task_done, NULL);
-  g_task_set_task_data (task, td, g_free);
+  g_task_set_task_data (task, td, close_task_data_free);
   g_task_run_in_thread (task, close_thread_func);
 }
 
@@ -437,6 +544,7 @@ list_task_done (GObject      *source_object,
 
   if (td->rc != GOODIX_QTEE_OK)
     {
+      goodixqtee_maybe_mark_reopen (self, td->rc, td->ta_errno);
       GError *err = goodixqtee_status_to_gerror (td->rc, td->ta_errno, "list");
       fpi_device_list_complete (dev, NULL, err);
       return;
@@ -511,12 +619,16 @@ delete_task_done (GObject      *source_object,
                   gpointer      user_data G_GNUC_UNUSED)
 {
   FpDevice *dev = FP_DEVICE (source_object);
+  FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (dev);
   DeleteTaskData *td = g_task_get_task_data (G_TASK (res));
   GError *err = NULL;
 
   if (td->rc != GOODIX_QTEE_OK)
-    err = goodixqtee_status_to_gerror (td->rc, td->ta_errno,
-                                       td->clear_all ? "clear_storage" : "delete");
+    {
+      goodixqtee_maybe_mark_reopen (self, td->rc, td->ta_errno);
+      err = goodixqtee_status_to_gerror (td->rc, td->ta_errno,
+                                         td->clear_all ? "clear_storage" : "delete");
+    }
 
   if (td->clear_all)
     fpi_device_clear_storage_complete (dev, err);
@@ -711,6 +823,7 @@ identify_task_done (GObject      *source_object,
 
   if (td->rc != GOODIX_QTEE_OK)
     {
+      goodixqtee_maybe_mark_reopen (self, td->rc, td->ta_errno);
       GError *err = goodixqtee_status_to_gerror (td->rc, td->ta_errno, "identify");
       fpi_device_identify_complete (dev, err);
       return;
@@ -993,6 +1106,7 @@ enroll_task_done (GObject      *source_object,
                   gpointer      user_data G_GNUC_UNUSED)
 {
   FpDevice *dev = FP_DEVICE (source_object);
+  FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (dev);
   EnrollTaskData *td = g_task_get_task_data (G_TASK (res));
   FpPrint *print = NULL;
   GVariant *data;
@@ -1012,6 +1126,7 @@ enroll_task_done (GObject      *source_object,
 
   if (td->rc != GOODIX_QTEE_OK)
     {
+      goodixqtee_maybe_mark_reopen (self, td->rc, td->ta_errno);
       GError *err = goodixqtee_status_to_gerror (td->rc, td->ta_errno, "enroll");
       fpi_device_enroll_complete (dev, NULL, err);
       return;
@@ -1100,6 +1215,7 @@ fpi_device_goodixqtee_finalize (GObject *object)
   g_mutex_lock (&self->lock);
   if (self->qtee)
     {
+      fp_info ("Finalizing Goodix QTEE device; unloading persistent TA session");
       goodix_qtee_close (self->qtee);
       self->qtee = NULL;
     }

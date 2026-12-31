@@ -26,6 +26,9 @@
 #include "goodix_qtee.h"
 #include "qtee_internal.h"
 
+#define GF_INIT_CAL_MAX_ATTEMPTS   10
+#define GF_INIT_CAL_RETRY_DELAY_US (250U * 1000U)
+
 struct goodix_qtee {
 	qtee_ctx_t          *q;
 	int                  fp_fd;
@@ -39,6 +42,8 @@ struct goodix_qtee {
 	int32_t              last_ta_errno;
 	bool                 debug;
 	bool                 ta_initialized;
+	bool                 suspended_idle;
+	bool                 irq_disabled;
 	bool                 pending_auth_finish;
 	uint32_t             pending_auth_gid;
 	uint32_t             pending_auth_fid;
@@ -548,10 +553,13 @@ void goodix_qtee_config_default(goodix_qtee_config_t *cfg)
 	cfg->debug = (env && env[0] && strcmp(env, "0") != 0);
 }
 
-static int ta_init_sequence(goodix_qtee_t *ctx, uint32_t group_id)
+static int ta_init_sequence(goodix_qtee_t *ctx, uint32_t group_id, bool *out_cal_saved)
 {
 	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
 	int rc;
+
+	if (out_cal_saved)
+		*out_cal_saved = false;
 
 	/* 1. GF_CMD_DETECT_SENSOR (1000) */
 	memset(buf, 0, 0x2c0);
@@ -621,6 +629,7 @@ static int ta_init_sequence(goodix_qtee_t *ctx, uint32_t group_id)
 	memcpy(ctx->info.vendor_id, buf + 0x88, sizeof(ctx->info.vendor_id));
 
 	/* 4. GF_CMD_INIT_FINISHED (1005) */
+	uint32_t cal_before = atomic_load(&ctx->q->cal_save_count);
 	memset(buf, 0, 0x90);
 	rc = gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_INIT_FINISHED, 0x80, true);
 	if (rc != GOODIX_QTEE_OK) {
@@ -628,6 +637,22 @@ static int ta_init_sequence(goodix_qtee_t *ctx, uint32_t group_id)
 			     goodix_qtee_strerror(rc), ctx->last_ta_errno,
 			     goodix_qtee_ta_strerror(ctx->last_ta_errno));
 		return rc;
+	}
+	bool cal_saved = (atomic_load(&ctx->q->cal_save_count) > cal_before);
+	if (out_cal_saved)
+		*out_cal_saved = cal_saved;
+	if (!cal_saved) {
+		/*
+		 * Verified in goodixfp64.b01 (base_update_all @ 0x2f0e0):
+		 * when a finger touches the side power button during
+		 * GF_CMD_INIT_FINISHED, base_update_all(is_init=1) aborts
+		 * before gf_base_update_finger_base (skipping gf_calibration.so)
+		 * yet still falls through to base_save_fdt_base /
+		 * gf_milan_update_fdt_base and returns GF_SUCCESS, latching
+		 * hardware FDT-DOWN thresholds to the touched value.
+		 */
+		ctx->last_ta_errno = GF_ERROR_INVALID_BASE;
+		return GOODIX_QTEE_ERR_BUSY;
 	}
 
 	/* 5. GF_CMD_GET_DEV_INFO (1089) — gf_milan_get_chip_config writes 4752B @ +0x2f4 */
@@ -769,13 +794,13 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 	usleep(10000);
 	drain_fp_irqs(ctx->fp_fd);
 
-	/* Drop stale capacitive FDT baseline before TA init so sensor calibrates fresh */
-	drop_stale_fdt_base(ctx->q, cfg.storage_dir);
-
+	bool cal_saved = false;
 	pthread_mutex_lock(&ctx->io_lock);
-	int rc = ta_init_sequence(ctx, cfg.group_id);
+	int rc = ta_init_sequence(ctx, cfg.group_id, &cal_saved);
 	pthread_mutex_unlock(&ctx->io_lock);
-	if (rc != GOODIX_QTEE_OK && !ctx->q->app_loaded_by_us) {
+	if (rc != GOODIX_QTEE_OK &&
+	    !(rc == GOODIX_QTEE_ERR_BUSY && !cal_saved && ctx->last_ta_errno == GF_ERROR_INVALID_BASE) &&
+	    !ctx->q->app_loaded_by_us) {
 		/*
 		 * Self-heal: we attached via lookupTA to a pre-existing resident TA
 		 * (e.g. from a crashed process or wedged OOM TA) whose init failed.
@@ -792,16 +817,69 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 			}
 			drop_stale_fdt_base(ctx->q, cfg.storage_dir);
 			pthread_mutex_lock(&ctx->io_lock);
-			rc = ta_init_sequence(ctx, cfg.group_id);
+			rc = ta_init_sequence(ctx, cfg.group_id, &cal_saved);
 			pthread_mutex_unlock(&ctx->io_lock);
 		}
 	}
+
+	/*
+	 * Cold-start obstructed-calibration guard (Layer 2):
+	 * If GF_CMD_INIT_FINISHED succeeded without saving gf_calibration.so,
+	 * the user's thumb was touching the power button during FDT calibration
+	 * and poisoned gf_fdt_base.so + hardware FDT-DOWN registers. Drop the
+	 * poisoned baseline, cleanly unload + reload the TA, wait 250ms for
+	 * finger lift, reset the sensor, and retry up to GF_INIT_CAL_MAX_ATTEMPTS.
+	 */
+	for (int attempt = 1;
+	     rc == GOODIX_QTEE_ERR_BUSY && !cal_saved &&
+	     ctx->last_ta_errno == GF_ERROR_INVALID_BASE &&
+	     attempt < GF_INIT_CAL_MAX_ATTEMPTS;
+	     attempt++) {
+		QTEE_LOG_ERR("GF_CMD_INIT_FINISHED did not save calibration (finger on sensor?); "
+			     "retrying (%d/%d) after 250ms",
+			     attempt + 1, GF_INIT_CAL_MAX_ATTEMPTS);
+		drop_stale_fdt_base(ctx->q, cfg.storage_dir);
+		pthread_mutex_lock(&ctx->io_lock);
+		memset(ctx->cmd_shm.addr, 0, 0x80);
+		(void)gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_EXIT, 0x6c, false);
+		pthread_mutex_unlock(&ctx->io_lock);
+		qtee_unload_ta(ctx->q);
+
+		usleep(GF_INIT_CAL_RETRY_DELAY_US);
+
+		if (load_ta_from_dirs(ctx->q, cfg.ta_dir, cfg.ta_name) != 0) {
+			QTEE_LOG_ERR("failed to reload TA '%s' during calibration retry", cfg.ta_name);
+			rc = GOODIX_QTEE_ERR_TEE;
+			break;
+		}
+		if (ioctl(ctx->fp_fd, GF_IOC_RESET) == 0) {
+			usleep(10000);
+			drain_fp_irqs(ctx->fp_fd);
+		}
+		pthread_mutex_lock(&ctx->io_lock);
+		rc = ta_init_sequence(ctx, cfg.group_id, &cal_saved);
+		pthread_mutex_unlock(&ctx->io_lock);
+	}
+
+	if (rc == GOODIX_QTEE_ERR_BUSY && !cal_saved &&
+	    ctx->last_ta_errno == GF_ERROR_INVALID_BASE) {
+		QTEE_LOG_ERR("sensor calibration still obstructed after %d attempts; "
+			     "dropping poisoned gf_fdt_base.so and aborting open",
+			     GF_INIT_CAL_MAX_ATTEMPTS);
+		drop_stale_fdt_base(ctx->q, cfg.storage_dir);
+		pthread_mutex_lock(&ctx->io_lock);
+		memset(ctx->cmd_shm.addr, 0, 0x80);
+		(void)gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_EXIT, 0x6c, false);
+		pthread_mutex_unlock(&ctx->io_lock);
+	}
+
 	if (rc != GOODIX_QTEE_OK) {
 		goodix_qtee_close(ctx);
 		return rc;
 	}
 
-	QTEE_LOG_DBG(ctx->q, "open complete (listener calls: fs=%u gpfs=%u time=%u rpmb=%u)",
+	QTEE_LOG_DBG(ctx->q, "open complete (cal_saved=%d listener calls: fs=%u gpfs=%u time=%u rpmb=%u)",
+		     cal_saved ? 1 : 0,
 		     atomic_load(&ctx->q->fs_calls),
 		     atomic_load(&ctx->q->gpfs_calls),
 		     atomic_load(&ctx->q->time_calls),
@@ -809,6 +887,115 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 
 	*out = ctx;
 	return GOODIX_QTEE_OK;
+}
+
+static int gf_resume_active_locked(goodix_qtee_t *ctx)
+{
+	if (!ctx || !ctx->ta_initialized || !ctx->q || !ctx->cmd_shm.addr || ctx->fp_fd < 0)
+		return GOODIX_QTEE_ERR_IO;
+
+	(void)goodix_qtee_reset_cancel(ctx);
+
+	if (ctx->irq_disabled) {
+		if (ioctl(ctx->fp_fd, GF_IOC_ENABLE_IRQ) < 0) {
+			QTEE_LOG_ERR("GF_IOC_ENABLE_IRQ failed: %s", strerror(errno));
+			return GOODIX_QTEE_ERR_IO;
+		}
+		ctx->irq_disabled = false;
+	}
+
+	/*
+	 * g_screen_status remains 1 across suspend_idle() (which never issues
+	 * GF_CMD_SCREEN_OFF), so a single GF_CMD_ENABLE_FINGERPRINT_MODULE(1)
+	 * wakes the TA and verifies IPC liveness in one QTEE roundtrip (<20ms).
+	 */
+	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
+	memset(buf, 0, 0x80);
+	buf[0x6c] = 1;
+	int rc = gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_ENABLE_FINGERPRINT_MODULE, 0x70, true);
+	if (rc != GOODIX_QTEE_OK)
+		return rc;
+
+	rc = gf_service_pending_irqs_locked(ctx);
+	if (rc != GOODIX_QTEE_OK)
+		return rc;
+
+	ctx->suspended_idle = false;
+	return GOODIX_QTEE_OK;
+}
+
+int goodix_qtee_suspend_idle(goodix_qtee_t *ctx)
+{
+	if (!ctx)
+		return GOODIX_QTEE_ERR_INVAL;
+
+	pthread_mutex_lock(&ctx->io_lock);
+	if (!ctx->ta_initialized || !ctx->q || !ctx->cmd_shm.addr || ctx->fp_fd < 0) {
+		pthread_mutex_unlock(&ctx->io_lock);
+		return GOODIX_QTEE_ERR_IO;
+	}
+	if (ctx->suspended_idle) {
+		pthread_mutex_unlock(&ctx->io_lock);
+		return GOODIX_QTEE_OK;
+	}
+
+	/* Flush deferred AUTHENTICATE_FINISH so adaptive learning saves right after unlock */
+	gf_flush_pending_auth_finish_locked(ctx, true);
+
+	int rc = gf_service_pending_irqs_locked(ctx);
+	if (rc != GOODIX_QTEE_OK) {
+		pthread_mutex_unlock(&ctx->io_lock);
+		return rc;
+	}
+
+	/* Cancel any active auth/enroll op so priority-0 OPERATION_NONE (GF_MODE_SLEEP) takes effect */
+	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
+	memset(buf, 0, 0x1000);
+	rc = gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_CANCEL, 0x1000, true);
+	if (rc == GOODIX_QTEE_ERR_TEE || rc == GOODIX_QTEE_ERR_IO || rc == GOODIX_QTEE_ERR_HW_BROKEN) {
+		pthread_mutex_unlock(&ctx->io_lock);
+		return rc;
+	}
+
+	/* GF_CMD_ENABLE_FINGERPRINT_MODULE(0) -> OPERATION_NONE (52) -> GF_MODE_SLEEP (2) */
+	memset(buf, 0, 0x80);
+	buf[0x6c] = 0;
+	rc = gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_ENABLE_FINGERPRINT_MODULE, 0x70, true);
+	if (rc != GOODIX_QTEE_OK) {
+		pthread_mutex_unlock(&ctx->io_lock);
+		return rc;
+	}
+
+	/* Service any trailing IRQ that fired before SLEEP settled */
+	(void)gf_service_pending_irqs_locked(ctx);
+
+	if (!ctx->irq_disabled) {
+		if (ioctl(ctx->fp_fd, GF_IOC_DISABLE_IRQ) < 0) {
+			QTEE_LOG_ERR("GF_IOC_DISABLE_IRQ failed: %s", strerror(errno));
+			pthread_mutex_unlock(&ctx->io_lock);
+			return GOODIX_QTEE_ERR_IO;
+		}
+		ctx->irq_disabled = true;
+		drain_fp_irqs(ctx->fp_fd);
+	}
+
+	ctx->suspended_idle = true;
+	QTEE_LOG_DBG(ctx->q, "suspended sensor/TA to low-power idle (IRQ disabled)");
+	pthread_mutex_unlock(&ctx->io_lock);
+	return GOODIX_QTEE_OK;
+}
+
+int goodix_qtee_resume_active(goodix_qtee_t *ctx)
+{
+	if (!ctx)
+		return GOODIX_QTEE_ERR_INVAL;
+
+	pthread_mutex_lock(&ctx->io_lock);
+	int rc = gf_resume_active_locked(ctx);
+	if (rc == GOODIX_QTEE_OK)
+		QTEE_LOG_DBG(ctx->q, "resumed sensor/TA to active mode (IRQ enabled)");
+	pthread_mutex_unlock(&ctx->io_lock);
+	return rc;
 }
 
 void goodix_qtee_close(goodix_qtee_t *ctx)
@@ -879,6 +1066,13 @@ int goodix_qtee_enumerate(goodix_qtee_t *ctx,
 	*out_count = 0;
 
 	pthread_mutex_lock(&ctx->io_lock);
+	if (ctx->suspended_idle) {
+		int rrc = gf_resume_active_locked(ctx);
+		if (rrc != GOODIX_QTEE_OK) {
+			pthread_mutex_unlock(&ctx->io_lock);
+			return rrc;
+		}
+	}
 	gf_flush_pending_auth_finish_locked(ctx, true);
 	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
 	memset(buf, 0, 0xd0);
@@ -921,6 +1115,13 @@ int goodix_qtee_remove(goodix_qtee_t *ctx, uint32_t group_id, uint32_t finger_id
 		return GOODIX_QTEE_ERR_INVAL;
 
 	pthread_mutex_lock(&ctx->io_lock);
+	if (ctx->suspended_idle) {
+		int rrc = gf_resume_active_locked(ctx);
+		if (rrc != GOODIX_QTEE_OK) {
+			pthread_mutex_unlock(&ctx->io_lock);
+			return rrc;
+		}
+	}
 	gf_flush_pending_auth_finish_locked(ctx, true);
 	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
 	memset(buf, 0, 0xe0);
@@ -937,6 +1138,13 @@ int goodix_qtee_remove_all(goodix_qtee_t *ctx, uint32_t group_id)
 		return GOODIX_QTEE_ERR_INVAL;
 
 	pthread_mutex_lock(&ctx->io_lock);
+	if (ctx->suspended_idle) {
+		int rrc = gf_resume_active_locked(ctx);
+		if (rrc != GOODIX_QTEE_OK) {
+			pthread_mutex_unlock(&ctx->io_lock);
+			return rrc;
+		}
+	}
 	gf_flush_pending_auth_finish_locked(ctx, true);
 	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
 	memset(buf, 0, 0xe0);
@@ -986,6 +1194,13 @@ int goodix_qtee_enroll_start(goodix_qtee_t *ctx, uint32_t group_id)
 	goodix_qtee_reset_cancel(ctx);
 
 	pthread_mutex_lock(&ctx->io_lock);
+	if (ctx->suspended_idle) {
+		int rrc = gf_resume_active_locked(ctx);
+		if (rrc != GOODIX_QTEE_OK) {
+			pthread_mutex_unlock(&ctx->io_lock);
+			return rrc;
+		}
+	}
 	gf_flush_pending_auth_finish_locked(ctx, true);
 	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
 
@@ -1178,6 +1393,13 @@ int goodix_qtee_auth_start(goodix_qtee_t *ctx, uint32_t group_id, uint64_t opera
 	goodix_qtee_reset_cancel(ctx);
 
 	pthread_mutex_lock(&ctx->io_lock);
+	if (ctx->suspended_idle) {
+		int rrc = gf_resume_active_locked(ctx);
+		if (rrc != GOODIX_QTEE_OK) {
+			pthread_mutex_unlock(&ctx->io_lock);
+			return rrc;
+		}
+	}
 	gf_flush_pending_auth_finish_locked(ctx, true);
 	(void)gf_service_pending_irqs_locked(ctx);
 
@@ -1400,6 +1622,13 @@ int goodix_qtee_test_irq_reset(goodix_qtee_t *ctx, uint32_t *out_irq_type)
 		*out_irq_type = 0;
 
 	pthread_mutex_lock(&ctx->io_lock);
+	if (ctx->suspended_idle) {
+		int rrc = gf_resume_active_locked(ctx);
+		if (rrc != GOODIX_QTEE_OK) {
+			pthread_mutex_unlock(&ctx->io_lock);
+			return rrc;
+		}
+	}
 	gf_flush_pending_auth_finish_locked(ctx, false);
 	pthread_mutex_unlock(&ctx->io_lock);
 

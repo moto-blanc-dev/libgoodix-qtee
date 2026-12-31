@@ -241,6 +241,7 @@ typedef struct {
 typedef struct {
 	int             last_errno;
 	int             open_fds[FS_MAX_TRACKED_FDS];
+	bool            open_fd_is_cal[FS_MAX_TRACKED_FDS];
 	DIR            *open_dirs[FS_MAX_TRACKED_DIRS];
 	pthread_mutex_t lock;
 } fs_svc_ctx_t;
@@ -414,11 +415,22 @@ static void fill_tz_stat(tz_stat_t *dst, const struct stat *st)
  * 1. FS Listener Dispatch (0x000a)
  * ========================================================================== */
 
+static bool path_is_calibration_file(const char *path)
+{
+	if (!path)
+		return false;
+	const char *base = strrchr(path, '/');
+	base = base ? (base + 1) : path;
+	return strcmp(base, "gf_calibration.so") == 0;
+}
+
 static void fs_ctx_init(fs_svc_ctx_t *fctx)
 {
 	fctx->last_errno = 0;
-	for (size_t i = 0; i < FS_MAX_TRACKED_FDS; i++)
+	for (size_t i = 0; i < FS_MAX_TRACKED_FDS; i++) {
 		fctx->open_fds[i] = -1;
+		fctx->open_fd_is_cal[i] = false;
+	}
 	for (size_t i = 0; i < FS_MAX_TRACKED_DIRS; i++)
 		fctx->open_dirs[i] = NULL;
 	pthread_mutex_init(&fctx->lock, NULL);
@@ -430,6 +442,7 @@ static void fs_ctx_destroy(fs_svc_ctx_t *fctx)
 		if (fctx->open_fds[i] >= 0) {
 			close(fctx->open_fds[i]);
 			fctx->open_fds[i] = -1;
+			fctx->open_fd_is_cal[i] = false;
 		}
 	}
 	for (size_t i = 0; i < FS_MAX_TRACKED_DIRS; i++) {
@@ -441,11 +454,12 @@ static void fs_ctx_destroy(fs_svc_ctx_t *fctx)
 	pthread_mutex_destroy(&fctx->lock);
 }
 
-static bool fs_track_fd(fs_svc_ctx_t *fctx, int fd)
+static bool fs_track_fd(fs_svc_ctx_t *fctx, int fd, bool is_cal)
 {
 	for (size_t i = 0; i < FS_MAX_TRACKED_FDS; i++) {
 		if (fctx->open_fds[i] < 0) {
 			fctx->open_fds[i] = fd;
+			fctx->open_fd_is_cal[i] = is_cal;
 			return true;
 		}
 	}
@@ -463,6 +477,17 @@ static bool fs_is_tracked_fd(const fs_svc_ctx_t *fctx, int fd)
 	return false;
 }
 
+static bool fs_is_cal_fd(const fs_svc_ctx_t *fctx, int fd)
+{
+	if (fd < 0)
+		return false;
+	for (size_t i = 0; i < FS_MAX_TRACKED_FDS; i++) {
+		if (fctx->open_fds[i] == fd)
+			return fctx->open_fd_is_cal[i];
+	}
+	return false;
+}
+
 static bool fs_untrack_fd(fs_svc_ctx_t *fctx, int fd)
 {
 	if (fd < 0)
@@ -470,6 +495,7 @@ static bool fs_untrack_fd(fs_svc_ctx_t *fctx, int fd)
 	for (size_t i = 0; i < FS_MAX_TRACKED_FDS; i++) {
 		if (fctx->open_fds[i] == fd) {
 			fctx->open_fds[i] = -1;
+			fctx->open_fd_is_cal[i] = false;
 			return true;
 		}
 	}
@@ -542,7 +568,7 @@ static int fs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len)
 			if (fd < 0) {
 				fctx->last_errno = errno;
 				rsp->ret = -1;
-			} else if (!fs_track_fd(fctx, fd)) {
+			} else if (!fs_track_fd(fctx, fd, path_is_calibration_file(path1))) {
 				close(fd);
 				fctx->last_errno = EMFILE;
 				rsp->ret = -1;
@@ -573,7 +599,7 @@ static int fs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len)
 			if (fd < 0) {
 				fctx->last_errno = errno;
 				rsp->ret = -1;
-			} else if (!fs_track_fd(fctx, fd)) {
+			} else if (!fs_track_fd(fctx, fd, path_is_calibration_file(path1))) {
 				close(fd);
 				fctx->last_errno = EMFILE;
 				rsp->ret = -1;
@@ -631,7 +657,7 @@ static int fs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len)
 			if (fd < 0) {
 				fctx->last_errno = errno;
 				rsp->ret = -1;
-			} else if (!fs_track_fd(fctx, fd)) {
+			} else if (!fs_track_fd(fctx, fd, path_is_calibration_file(path1))) {
 				close(fd);
 				fctx->last_errno = EMFILE;
 				rsp->ret = -1;
@@ -671,6 +697,8 @@ static int fs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len)
 			ssize_t w = write(fd, req->buf, cnt);
 			if (w < 0)
 				fctx->last_errno = errno;
+			else if (w > 0 && fs_is_cal_fd(fctx, fd))
+				atomic_fetch_add(&q->cal_save_count, 1);
 			rsp->ret = (int32_t)w;
 		}
 		rsp->cmd_id = cmd_id;
@@ -875,6 +903,8 @@ static int fs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len)
 			rsp->ret = rename(path1, path2);
 			if (rsp->ret < 0)
 				fctx->last_errno = errno;
+			else if (path_is_calibration_file(path2))
+				atomic_fetch_add(&q->cal_save_count, 1);
 		}
 		rsp->cmd_id = cmd_id;
 		break;
@@ -1304,6 +1334,8 @@ static int gpfs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len
 		rsp->cmd_id = cmd_id;
 		rsp->err = err;
 		rsp->num_bytes_written = (err == 0) ? (uint32_t)done : 0;
+		if (err == 0 && done > 0 && path_is_calibration_file(path1))
+			atomic_fetch_add(&q->cal_save_count, 1);
 		QTEE_LOG_DBG(q, "GPFS write('%s', off=%d, want=%zu, bak=%u) -> err=%d wrote=%u",
 			     path1, raw_off, want, backup, rsp->err, rsp->num_bytes_written);
 		pthread_mutex_unlock(&gctx->lock);
@@ -1358,8 +1390,11 @@ static int gpfs_dispatch(qtee_ctx_t *q, void *svc_ctx, void *buf, size_t buf_len
 		} else {
 			ensure_parent_dir(path2);
 			rsp->err = (rename(path1, path2) < 0) ? errno : 0;
-			if (rsp->err == 0)
+			if (rsp->err == 0) {
 				fsync_parent_dir(path2);
+				if (path_is_calibration_file(path2))
+					atomic_fetch_add(&q->cal_save_count, 1);
+			}
 		}
 		pthread_mutex_unlock(&gctx->lock);
 		return 0;

@@ -24,8 +24,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "goodix_qtee.h"
+
+static uint64_t now_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static goodix_qtee_t *g_ctx = NULL;
 
@@ -56,9 +65,10 @@ static void usage(const char *prog)
 		"  probe        Load goodixfp64 TA, init sensor, show info, test reset+IRQ\n"
 		"  enumerate    List enrolled templates\n"
 		"  enroll       Interactive enrollment\n"
-		"  auth         Interactive authentication\n"
-		"  remove <id>  Remove finger_id\n"
-		"  remove-all   Remove all templates in group 0\n",
+		"  auth             Interactive authentication\n"
+		"  remove <id>      Remove finger_id\n"
+		"  remove-all       Remove all templates in group 0\n"
+		"  stress-idle [N]  Test N cycles of suspend_idle -> resume_active -> auth -> cancel + irq_reset\n",
 		prog);
 }
 
@@ -239,6 +249,105 @@ int main(int argc, char **argv)
 			exit_code = 1;
 		} else {
 			printf("Removed all templates in group_id=%u\n", cfg.group_id);
+		}
+	} else if (strcmp(cmd, "stress-idle") == 0) {
+		int cycles = 20;
+		if (argi < argc)
+			cycles = atoi(argv[argi]);
+		if (cycles < 1)
+			cycles = 1;
+
+		uint64_t max_resume_ms = 0, sum_resume_ms = 0;
+		size_t last_count = 0;
+
+		rc = goodix_qtee_suspend_idle(ctx);
+		if (rc != GOODIX_QTEE_OK) {
+			fprintf(stderr, "initial suspend_idle failed: %s (%d, ta=%d [%s])\n",
+				goodix_qtee_strerror(rc), rc,
+				goodix_qtee_get_last_ta_errno(ctx),
+				goodix_qtee_ta_strerror(goodix_qtee_get_last_ta_errno(ctx)));
+			exit_code = 1;
+		}
+
+		for (int i = 0; i < cycles && exit_code == 0; i++) {
+			uint64_t t0 = now_ms();
+			rc = goodix_qtee_resume_active(ctx);
+			uint64_t dt = now_ms() - t0;
+			if (rc != GOODIX_QTEE_OK) {
+				fprintf(stderr, "cycle %d/%d resume_active failed: %s (%d, ta=%d [%s])\n",
+					i + 1, cycles, goodix_qtee_strerror(rc), rc,
+					goodix_qtee_get_last_ta_errno(ctx),
+					goodix_qtee_ta_strerror(goodix_qtee_get_last_ta_errno(ctx)));
+				exit_code = 1;
+				break;
+			}
+			sum_resume_ms += dt;
+			if (dt > max_resume_ms)
+				max_resume_ms = dt;
+
+			goodix_qtee_template_t list[GOODIX_QTEE_MAX_TEMPLATES];
+			size_t count = 0;
+			rc = goodix_qtee_enumerate(ctx, list, GOODIX_QTEE_MAX_TEMPLATES, &count);
+			if (rc != GOODIX_QTEE_OK) {
+				fprintf(stderr, "cycle %d/%d enumerate failed: %s (%d, ta=%d)\n",
+					i + 1, cycles, goodix_qtee_strerror(rc), rc,
+					goodix_qtee_get_last_ta_errno(ctx));
+				exit_code = 1;
+				break;
+			}
+			last_count = count;
+
+			rc = goodix_qtee_auth_start(ctx, cfg.group_id, 0);
+			if (rc != GOODIX_QTEE_OK) {
+				fprintf(stderr, "cycle %d/%d auth_start failed: %s (%d, ta=%d)\n",
+					i + 1, cycles, goodix_qtee_strerror(rc), rc,
+					goodix_qtee_get_last_ta_errno(ctx));
+				exit_code = 1;
+				break;
+			}
+
+			rc = goodix_qtee_auth_cancel(ctx);
+			if (rc != GOODIX_QTEE_OK) {
+				fprintf(stderr, "cycle %d/%d auth_cancel failed: %s (%d, ta=%d)\n",
+					i + 1, cycles, goodix_qtee_strerror(rc), rc,
+					goodix_qtee_get_last_ta_errno(ctx));
+				exit_code = 1;
+				break;
+			}
+
+			rc = goodix_qtee_suspend_idle(ctx);
+			if (rc != GOODIX_QTEE_OK) {
+				fprintf(stderr, "cycle %d/%d suspend_idle failed: %s (%d, ta=%d)\n",
+					i + 1, cycles, goodix_qtee_strerror(rc), rc,
+					goodix_qtee_get_last_ta_errno(ctx));
+				exit_code = 1;
+				break;
+			}
+
+			printf("  cycle %2d/%d: resume=%llums templates=%zu OK\n",
+			       i + 1, cycles, (unsigned long long)dt, count);
+		}
+
+		if (exit_code == 0) {
+			rc = goodix_qtee_resume_active(ctx);
+			if (rc != GOODIX_QTEE_OK) {
+				fprintf(stderr, "final resume_active failed: %s (%d)\n",
+					goodix_qtee_strerror(rc), rc);
+				exit_code = 1;
+			} else {
+				uint32_t irq_type = 0;
+				rc = goodix_qtee_test_irq_reset(ctx, &irq_type);
+				printf("stress_idle summary: %d/%d OK, avg_resume=%.1fms max_resume=%llums templates=%zu, post_idle_irq_reset=%s (irq_type=0x%08x ta=%d)\n",
+				       cycles, cycles,
+				       (double)sum_resume_ms / (double)cycles,
+				       (unsigned long long)max_resume_ms,
+				       last_count,
+				       rc == GOODIX_QTEE_OK ? "OK" : "FAIL",
+				       irq_type,
+				       goodix_qtee_get_last_ta_errno(ctx));
+				if (rc != GOODIX_QTEE_OK)
+					exit_code = 1;
+			}
 		}
 	} else {
 		fprintf(stderr, "Unknown command: %s\n", cmd);
