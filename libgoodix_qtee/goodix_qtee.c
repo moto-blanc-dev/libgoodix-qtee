@@ -8,8 +8,10 @@
 #define _GNU_SOURCE
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -28,6 +30,9 @@
 
 #define GF_INIT_CAL_MAX_ATTEMPTS   10
 #define GF_INIT_CAL_RETRY_DELAY_US (250U * 1000U)
+#define GF_INIT_PWRKEY_WAIT_MAX_MS 1000
+#define GF_AUTH_MAX_REARMS         3
+#define GF_AUTH_MAX_MATCH_RETRIES  16
 
 struct goodix_qtee {
 	qtee_ctx_t          *q;
@@ -122,6 +127,66 @@ static void drain_fp_irqs(int fp_fd)
 	while (read(fp_fd, &seq, sizeof(seq)) == (ssize_t)sizeof(seq)) {
 		/* Discard coalesced boot/reset IRQs */
 	}
+}
+
+/*
+ * Best-effort check for whether KEY_POWER is currently held on any accessible
+ * /dev/input/event* device (the Goodix sensor on blanc is embedded in the side
+ * power button). Silently returns false if /dev/input is inaccessible (e.g.
+ * under fprintd's systemd sandbox without char-input access).
+ */
+static bool is_power_key_pressed(void)
+{
+	DIR *dir = opendir("/dev/input");
+	if (!dir)
+		return false;
+
+	bool pressed = false;
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (strncmp(de->d_name, "event", 5) != 0 ||
+		    de->d_name[5] < '0' || de->d_name[5] > '9')
+			continue;
+
+		char path[300];
+		int n = snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+		if (n < 0 || (size_t)n >= sizeof(path))
+			continue;
+
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+
+		unsigned char key_cap[(KEY_MAX + 7) / 8];
+		memset(key_cap, 0, sizeof(key_cap));
+		if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_cap)), key_cap) >= 0 &&
+		    (key_cap[KEY_POWER / 8] & (1U << (KEY_POWER % 8))) != 0) {
+			unsigned char key_state[(KEY_MAX + 7) / 8];
+			memset(key_state, 0, sizeof(key_state));
+			if (ioctl(fd, EVIOCGKEY(sizeof(key_state)), key_state) >= 0 &&
+			    (key_state[KEY_POWER / 8] & (1U << (KEY_POWER % 8))) != 0) {
+				pressed = true;
+			}
+		}
+
+		close(fd);
+		if (pressed)
+			break;
+	}
+
+	closedir(dir);
+	return pressed;
+}
+
+static void wait_power_key_released(int max_wait_ms)
+{
+	if (!is_power_key_pressed())
+		return;
+
+	QTEE_LOG_ERR("KEY_POWER held before sensor calibration; waiting up to %dms for release",
+		     max_wait_ms);
+	for (int waited = 0; waited < max_wait_ms && is_power_key_pressed(); waited += 50)
+		usleep(50U * 1000U);
 }
 
 static int map_ta_errno(int32_t ta_errno)
@@ -275,12 +340,14 @@ static int gf_send_cmd_locked(goodix_qtee_t *ctx,
 	return map_ta_errno(ta_err);
 }
 
-static int gf_run_irq_locked(goodix_qtee_t *ctx, bool allow_auto_reset)
+static int gf_run_irq_from_step_locked(goodix_qtee_t *ctx,
+				       uint32_t initial_step,
+				       bool allow_auto_reset)
 {
 	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
 	memset(buf, 0, GF_IRQ_CMD_BUF_LEN);
 
-	uint32_t step = GF_IRQ_STEP_POLLING;
+	uint32_t step = initial_step;
 	memcpy(buf + 0x98, &step, sizeof(step));
 
 	int rc = GOODIX_QTEE_OK;
@@ -329,14 +396,20 @@ static int gf_run_irq_locked(goodix_qtee_t *ctx, bool allow_auto_reset)
 	return rc;
 }
 
+static int gf_run_irq_locked(goodix_qtee_t *ctx, bool allow_auto_reset)
+{
+	return gf_run_irq_from_step_locked(ctx, GF_IRQ_STEP_POLLING, allow_auto_reset);
+}
+
 /*
  * Wait briefly for a post-reset sensor IRQ and service it so the hardware
  * IRQ line returns LOW and the TA finishes reset recovery. Caller holds io_lock.
+ * Returns true if a post-reset IRQ was received and serviced.
  */
-static void gf_service_post_reset_irq_locked(goodix_qtee_t *ctx, int timeout_ms)
+static bool gf_service_post_reset_irq_locked(goodix_qtee_t *ctx, int timeout_ms)
 {
 	if (!ctx || ctx->fp_fd < 0 || !ctx->ta_initialized)
-		return;
+		return false;
 
 	struct pollfd pfd = { .fd = ctx->fp_fd, .events = POLLIN };
 	int pr = poll(&pfd, 1, timeout_ms);
@@ -347,8 +420,10 @@ static void gf_service_post_reset_irq_locked(goodix_qtee_t *ctx, int timeout_ms)
 			QTEE_LOG_DBG(ctx->q, "servicing post-reset IRQ seq=%llu",
 				     (unsigned long long)seq);
 			(void)gf_run_irq_locked(ctx, false);
+			return true;
 		}
 	}
+	return false;
 }
 
 /*
@@ -378,10 +453,22 @@ static int gf_service_pending_irqs_locked(goodix_qtee_t *ctx)
 
 		gf_cmd_header_t hdr;
 		memcpy(&hdr, ctx->cmd_shm.addr, sizeof(hdr));
+		uint32_t irq_type = 0;
+		memcpy(&irq_type, (uint8_t *)ctx->cmd_shm.addr + 0x6c, sizeof(irq_type));
+		QTEE_LOG_ERR("serviced pending idle IRQ seq=%llu iter=%d irq=0x%x ta=%d mode=%u op=%u rst=%u",
+			     (unsigned long long)seq, i, irq_type, ctx->last_ta_errno,
+			     hdr.mode, hdr.operation, hdr.reset_flag);
 		if (hdr.reset_flag == 1)
 			gf_service_post_reset_irq_locked(ctx, 100);
 	}
 	return GOODIX_QTEE_OK;
+}
+
+static bool gf_is_auth_op(uint32_t op)
+{
+	return op == GF_OP_AUTH_IMAGE ||
+	       op == GF_OP_AUTH_FF ||
+	       op == GF_OP_AUTH_SLEEP;
 }
 
 static int gf_send_authenticate_locked(goodix_qtee_t *ctx,
@@ -399,6 +486,53 @@ static int gf_send_authenticate_locked(goodix_qtee_t *ctx,
 	memcpy(buf + 0x7c, &special_flag, sizeof(special_flag));
 
 	return gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_AUTHENTICATE, 0x80, true);
+}
+
+/*
+ * Force a real hardware mode transition to escape cur_chip_state=4 (FDT_UP)
+ * or cur_chip_state=5 (IDLE) traps where hdr.operation still reports
+ * GF_OP_AUTH_IMAGE:
+ *   GF_CMD_CANCEL (GF_MODE_SLEEP, cur_chip_state=0)
+ *     -> gf_service_pending_irqs_locked()
+ *     -> GF_CMD_AUTHENTICATE (GF_MODE_IMAGE / FDT_DOWN, cur_chip_state=3)
+ *
+ * Issuing GF_CMD_CANCEL first ensures gf_hw_set_mode never short-circuits on
+ * 0x599a0 ("chip mode is same"). Caller must hold ctx->io_lock.
+ */
+static int gf_rearm_authenticate_locked(goodix_qtee_t *ctx)
+{
+	uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
+	memset(buf, 0, 0x1000);
+	int rc = gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_CANCEL, 0x1000, true);
+	if (rc == GOODIX_QTEE_ERR_TEE || rc == GOODIX_QTEE_ERR_IO ||
+	    rc == GOODIX_QTEE_ERR_HW_BROKEN)
+		return rc;
+
+	gf_cmd_header_t hdr;
+	memcpy(&hdr, buf, sizeof(hdr));
+	if (hdr.reset_flag == 1)
+		(void)gf_service_post_reset_irq_locked(ctx, 150);
+
+	rc = gf_service_pending_irqs_locked(ctx);
+	if (rc != GOODIX_QTEE_OK)
+		return rc;
+
+	rc = gf_send_authenticate_locked(ctx, ctx->auth_group_id, ctx->auth_op_id);
+	if (rc != GOODIX_QTEE_OK)
+		return rc;
+
+	memcpy(&hdr, buf, sizeof(hdr));
+	if (hdr.reset_flag == 1) {
+		(void)gf_service_post_reset_irq_locked(ctx, 150);
+		memcpy(&hdr, buf, sizeof(hdr));
+	}
+
+	if (!gf_is_auth_op(hdr.operation) || hdr.mode != GF_MODE_IMAGE) {
+		QTEE_LOG_ERR("re-arm AUTHENTICATE left unexpected state (mode=%u op=%u rst=%u ta=%d)",
+			     hdr.mode, hdr.operation, hdr.reset_flag, ctx->last_ta_errno);
+		return GOODIX_QTEE_ERR_HW_BROKEN;
+	}
+	return GOODIX_QTEE_OK;
 }
 
 /*
@@ -462,6 +596,19 @@ static void gf_flush_pending_auth_finish_locked(goodix_qtee_t *ctx,
 			     "deferred AUTHENTICATE_FINISH(gid=%u, fid=%u) rc=%d ta=%d",
 			     gid, fid, rc, ctx->last_ta_errno);
 	}
+}
+
+static bool gf_is_cancelled(goodix_qtee_t *ctx, int cancel_fd)
+{
+	if (atomic_load(&ctx->cancelled))
+		return true;
+	if (cancel_fd >= 0) {
+		struct pollfd pfd = { .fd = cancel_fd, .events = POLLIN };
+		int pr = poll(&pfd, 1, 0);
+		if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)))
+			return true;
+	}
+	return false;
 }
 
 static int wait_for_irq_event(goodix_qtee_t *ctx, int cancel_fd, int timeout_ms, uint64_t *seq_out)
@@ -629,6 +776,7 @@ static int ta_init_sequence(goodix_qtee_t *ctx, uint32_t group_id, bool *out_cal
 	memcpy(ctx->info.vendor_id, buf + 0x88, sizeof(ctx->info.vendor_id));
 
 	/* 4. GF_CMD_INIT_FINISHED (1005) */
+	bool pwr_held_before = is_power_key_pressed();
 	uint32_t cal_before = atomic_load(&ctx->q->cal_save_count);
 	memset(buf, 0, 0x90);
 	rc = gf_send_cmd_locked(ctx, GF_TARGET_CORE, GF_CMD_INIT_FINISHED, 0x80, true);
@@ -638,18 +786,20 @@ static int ta_init_sequence(goodix_qtee_t *ctx, uint32_t group_id, bool *out_cal
 			     goodix_qtee_ta_strerror(ctx->last_ta_errno));
 		return rc;
 	}
-	bool cal_saved = (atomic_load(&ctx->q->cal_save_count) > cal_before);
+	bool pwr_held_after = is_power_key_pressed();
+	bool cal_saved = (atomic_load(&ctx->q->cal_save_count) > cal_before) &&
+			 !pwr_held_before && !pwr_held_after;
 	if (out_cal_saved)
 		*out_cal_saved = cal_saved;
 	if (!cal_saved) {
 		/*
-		 * Verified in goodixfp64.b01 (base_update_all @ 0x2f0e0):
-		 * when a finger touches the side power button during
-		 * GF_CMD_INIT_FINISHED, base_update_all(is_init=1) aborts
-		 * before gf_base_update_finger_base (skipping gf_calibration.so)
-		 * yet still falls through to base_save_fdt_base /
-		 * gf_milan_update_fdt_base and returns GF_SUCCESS, latching
-		 * hardware FDT-DOWN thresholds to the touched value.
+		 * Verified in goodixfp64.b01 (base_update_all @ 0x2f0e0 &
+		 * gf_base_update_finger_base @ 0x30650): when a finger touches
+		 * the side power button during GF_CMD_INIT_FINISHED, either
+		 * base_update_all(is_init=1) skips gf_calibration.so (cal_saved==0)
+		 * or a partial/lifting power-key press contaminates FDT sample #1
+		 * (0x2f190) while still saving gf_calibration.so. Both return
+		 * GF_SUCCESS with poisoned gf_fdt_base.so + HW FDT-DOWN registers.
 		 */
 		ctx->last_ta_errno = GF_ERROR_INVALID_BASE;
 		return GOODIX_QTEE_ERR_BUSY;
@@ -794,7 +944,17 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 	usleep(10000);
 	drain_fp_irqs(ctx->fp_fd);
 
+	/*
+	 * Drop any cached gf_fdt_base.so before Attempt 1 as well so
+	 * gf_base_init_finished (0x30a24 -> 0x5e4e0) never pre-loads a stale
+	 * or poisoned FDT baseline from a prior crash/session, and wait
+	 * best-effort if KEY_POWER is currently held (no-op under sandbox).
+	 */
+	drop_stale_fdt_base(ctx->q, cfg.storage_dir);
+	wait_power_key_released(GF_INIT_PWRKEY_WAIT_MAX_MS);
+
 	bool cal_saved = false;
+	int attempts_used = 1;
 	pthread_mutex_lock(&ctx->io_lock);
 	int rc = ta_init_sequence(ctx, cfg.group_id, &cal_saved);
 	pthread_mutex_unlock(&ctx->io_lock);
@@ -816,6 +976,7 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 				drain_fp_irqs(ctx->fp_fd);
 			}
 			drop_stale_fdt_base(ctx->q, cfg.storage_dir);
+			wait_power_key_released(GF_INIT_PWRKEY_WAIT_MAX_MS);
 			pthread_mutex_lock(&ctx->io_lock);
 			rc = ta_init_sequence(ctx, cfg.group_id, &cal_saved);
 			pthread_mutex_unlock(&ctx->io_lock);
@@ -824,18 +985,17 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 
 	/*
 	 * Cold-start obstructed-calibration guard (Layer 2):
-	 * If GF_CMD_INIT_FINISHED succeeded without saving gf_calibration.so,
-	 * the user's thumb was touching the power button during FDT calibration
-	 * and poisoned gf_fdt_base.so + hardware FDT-DOWN registers. Drop the
-	 * poisoned baseline, cleanly unload + reload the TA, wait 250ms for
-	 * finger lift, reset the sensor, and retry up to GF_INIT_CAL_MAX_ATTEMPTS.
+	 * If GF_CMD_INIT_FINISHED succeeded without clean calibration (finger
+	 * on sensor or KEY_POWER held), drop the poisoned baseline, cleanly
+	 * unload + reload the TA, wait 250ms for finger lift, reset the sensor,
+	 * and retry up to GF_INIT_CAL_MAX_ATTEMPTS.
 	 */
 	for (int attempt = 1;
 	     rc == GOODIX_QTEE_ERR_BUSY && !cal_saved &&
 	     ctx->last_ta_errno == GF_ERROR_INVALID_BASE &&
 	     attempt < GF_INIT_CAL_MAX_ATTEMPTS;
 	     attempt++) {
-		QTEE_LOG_ERR("GF_CMD_INIT_FINISHED did not save calibration (finger on sensor?); "
+		QTEE_LOG_ERR("GF_CMD_INIT_FINISHED did not save clean calibration (finger/KEY_POWER on sensor?); "
 			     "retrying (%d/%d) after 250ms",
 			     attempt + 1, GF_INIT_CAL_MAX_ATTEMPTS);
 		drop_stale_fdt_base(ctx->q, cfg.storage_dir);
@@ -846,6 +1006,7 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 		qtee_unload_ta(ctx->q);
 
 		usleep(GF_INIT_CAL_RETRY_DELAY_US);
+		wait_power_key_released(GF_INIT_PWRKEY_WAIT_MAX_MS);
 
 		if (load_ta_from_dirs(ctx->q, cfg.ta_dir, cfg.ta_name) != 0) {
 			QTEE_LOG_ERR("failed to reload TA '%s' during calibration retry", cfg.ta_name);
@@ -856,6 +1017,7 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 			usleep(10000);
 			drain_fp_irqs(ctx->fp_fd);
 		}
+		attempts_used = attempt + 1;
 		pthread_mutex_lock(&ctx->io_lock);
 		rc = ta_init_sequence(ctx, cfg.group_id, &cal_saved);
 		pthread_mutex_unlock(&ctx->io_lock);
@@ -876,6 +1038,11 @@ int goodix_qtee_open(const goodix_qtee_config_t *user_cfg, goodix_qtee_t **out)
 	if (rc != GOODIX_QTEE_OK) {
 		goodix_qtee_close(ctx);
 		return rc;
+	}
+
+	if (attempts_used > 1) {
+		QTEE_LOG_ERR("sensor calibration succeeded on attempt %d/%d",
+			     attempts_used, GF_INIT_CAL_MAX_ATTEMPTS);
 	}
 
 	QTEE_LOG_DBG(ctx->q, "open complete (cal_saved=%d listener calls: fs=%u gpfs=%u time=%u rpmb=%u)",
@@ -1406,6 +1573,21 @@ int goodix_qtee_auth_start(goodix_qtee_t *ctx, uint32_t group_id, uint64_t opera
 	ctx->auth_group_id = group_id;
 	ctx->auth_op_id = operation_id;
 	int rc = gf_send_authenticate_locked(ctx, group_id, operation_id);
+	if (rc == GOODIX_QTEE_OK) {
+		gf_cmd_header_t hdr;
+		memcpy(&hdr, ctx->cmd_shm.addr, sizeof(hdr));
+		if (hdr.reset_flag == 1) {
+			bool serviced = gf_service_post_reset_irq_locked(ctx, 150);
+			memcpy(&hdr, ctx->cmd_shm.addr, sizeof(hdr));
+			QTEE_LOG_ERR("auth_start GF_CMD_AUTHENTICATE requested reset (serviced=%d mode=%u op=%u ta=%d)",
+				     serviced ? 1 : 0, hdr.mode, hdr.operation, ctx->last_ta_errno);
+		}
+		if (!gf_is_auth_op(hdr.operation) || hdr.mode != GF_MODE_IMAGE) {
+			QTEE_LOG_ERR("auth_start left unexpected state (mode=%u op=%u rst=%u ta=%d); re-arming once",
+				     hdr.mode, hdr.operation, hdr.reset_flag, ctx->last_ta_errno);
+			rc = gf_rearm_authenticate_locked(ctx);
+		}
+	}
 	pthread_mutex_unlock(&ctx->io_lock);
 	return rc;
 }
@@ -1420,7 +1602,7 @@ int goodix_qtee_auth_wait(goodix_qtee_t *ctx,
 
 	memset(res, 0, sizeof(*res));
 	uint64_t deadline = (timeout_ms >= 0) ? (monotonic_ms() + (uint64_t)timeout_ms) : 0;
-	bool saw_match_retry = false;
+	bool saw_finger_down = false;
 	int rearm_count = 0;
 
 	for (;;) {
@@ -1439,7 +1621,9 @@ int goodix_qtee_auth_wait(goodix_qtee_t *ctx,
 
 		pthread_mutex_lock(&ctx->io_lock);
 		uint8_t *buf = (uint8_t *)ctx->cmd_shm.addr;
+		uint32_t cal_before = atomic_load(&ctx->q->cal_save_count);
 		int rc = gf_run_irq_locked(ctx, true);
+		uint32_t cal_delta = atomic_load(&ctx->q->cal_save_count) - cal_before;
 		if (rc == GOODIX_QTEE_ERR_CANCELLED ||
 		    rc == GOODIX_QTEE_ERR_TEE ||
 		    rc == GOODIX_QTEE_ERR_IO ||
@@ -1457,66 +1641,180 @@ int goodix_qtee_auth_wait(goodix_qtee_t *ctx,
 		memcpy(&fid, buf + 0x84, sizeof(fid));
 		int32_t ta_err = ctx->last_ta_errno;
 
-		QTEE_LOG_DBG(ctx->q, "auth IRQ seq=%llu irq_type=0x%x ta=%d op=%u rst=%u gid=%u fid=%u fast=%u",
+		QTEE_LOG_DBG(ctx->q,
+			     "auth IRQ seq=%llu irq_type=0x%x ta=%d mode=%u op=%u rst=%u cal_delta=%u gid=%u fid=%u fast=%u",
 			     (unsigned long long)irq_seq, irq_type, ta_err,
-			     hdr.operation, hdr.reset_flag, gid, fid, too_fast);
+			     hdr.mode, hdr.operation, hdr.reset_flag, cal_delta,
+			     gid, fid, too_fast);
 
-		bool did_reset = (hdr.reset_flag == 1);
-		if (did_reset) {
-			gf_service_post_reset_irq_locked(ctx, 100);
-			memcpy(&hdr, buf, sizeof(hdr));
-		}
-
-		bool non_image_recovery =
-			did_reset ||
-			(irq_type & (GF_IRQ_RESET_MASK | GF_IRQ_ESD_MASK)) ||
-			((irq_type & GF_IRQ_FDT_REVERSE_MASK) &&
-			 !(irq_type & (GF_IRQ_IMAGE_MASK | GF_IRQ_ONE_FRAME_DONE_MASK)));
-
-		if (ta_err == GF_ERROR_DO_NOT_NOTIFY || non_image_recovery) {
-			/*
-			 * If a sensor reset / ESD / FDT recovery dropped the TA out
-			 * of AUTHENTICATE mode (e.g. back to GF_OP_NONE), re-arm
-			 * GF_CMD_AUTHENTICATE so the sensor never goes silently deaf.
-			 */
-			if (non_image_recovery &&
-			    hdr.operation != GF_OP_AUTH_IMAGE &&
-			    hdr.operation != GF_OP_AUTH_FF &&
-			    hdr.operation != GF_OP_AUTH_SLEEP &&
-			    rearm_count < 3) {
-				rearm_count++;
-				QTEE_LOG_DBG(ctx->q,
-					     "re-arming AUTHENTICATE after recovery (irq=0x%x op=%u attempt=%d)",
-					     irq_type, hdr.operation, rearm_count);
-				(void)gf_send_authenticate_locked(ctx, ctx->auth_group_id, ctx->auth_op_id);
-			}
-			pthread_mutex_unlock(&ctx->io_lock);
-			continue;
-		}
+		if (irq_type & GF_IRQ_FINGER_DOWN_MASK)
+			saw_finger_down = true;
 
 		/*
 		 * Multi-frame auth retry (verified in goodixfp64 gf_irq_authenticate
-		 * @ 0x52880..0x52ab4): when fail_count < max_retry, TA returns 1064
-		 * (GF_ERROR_MATCH_FAIL_AND_RETRY) and leaves the sensor armed for the
-		 * next frame while the finger stays down. Wait for subsequent frames;
-		 * if the user lifts the finger before max_retry (FINGER_UP), report
-		 * clean non-match (unless too_fast).
+		 * @ 0x52880..0x52ab4 and gf_irq @ 0x52c50..0x52d98):
+		 * When fail_count < max_retry, TA returns GF_ERROR_MATCH_FAIL_AND_RETRY
+		 * (1064) with *need_switch_mode = 0 and suspend_data_sampling_flag = 1
+		 * (cur_chip_state stays 2 = IMAGE with reg 0x0054 paused and GPIO 147
+		 * LOW), so NO further hardware IRQ can fire. Never return to poll() on
+		 * 1064: drive subsequent frames directly via GF_CMD_IRQ with
+		 * step = GF_IRQ_STEP_POLLING_IMAGE (2) (which runs
+		 * gf_hw_data_sample_resume() @ 0x5e240) until match (0), finger lift
+		 * or max_retry (1006 = NOT_MATCH), TOO_FAST (1094), reset, cancel, or
+		 * the safety cap.
 		 */
-		if (ta_err == GF_ERROR_MATCH_FAIL_AND_RETRY) {
-			saw_match_retry = true;
-			pthread_mutex_unlock(&ctx->io_lock);
-			continue;
-		}
-
-		if (!(irq_type & (GF_IRQ_IMAGE_MASK | GF_IRQ_ONE_FRAME_DONE_MASK)) &&
-		    ta_err == GF_SUCCESS && !too_fast) {
-			if ((irq_type & GF_IRQ_FINGER_UP_MASK) && saw_match_retry) {
+		int match_retries = 0;
+		while (ta_err == GF_ERROR_MATCH_FAIL_AND_RETRY && hdr.reset_flag != 1) {
+			if (gf_is_cancelled(ctx, cancel_fd)) {
+				pthread_mutex_unlock(&ctx->io_lock);
+				return GOODIX_QTEE_ERR_CANCELLED;
+			}
+			if (timeout_ms >= 0 && monotonic_ms() >= deadline) {
+				pthread_mutex_unlock(&ctx->io_lock);
+				return GOODIX_QTEE_ERR_TIMEOUT;
+			}
+			if (match_retries >= GF_AUTH_MAX_MATCH_RETRIES) {
+				QTEE_LOG_ERR("auth MATCH_FAIL_AND_RETRY cap (%d) reached (seq=%llu irq=0x%x mode=%u op=%u); returning NOT_MATCH",
+					     GF_AUTH_MAX_MATCH_RETRIES,
+					     (unsigned long long)irq_seq, irq_type,
+					     hdr.mode, hdr.operation);
 				pthread_mutex_unlock(&ctx->io_lock);
 				res->irq_type = irq_type;
 				res->ta_errno = GF_ERROR_NOT_MATCH;
 				res->matched = false;
 				res->retry = GOODIX_QTEE_RETRY_NONE;
 				return GOODIX_QTEE_OK;
+			}
+
+			match_retries++;
+			uint32_t rcal_before = atomic_load(&ctx->q->cal_save_count);
+			rc = gf_run_irq_from_step_locked(ctx, GF_IRQ_STEP_POLLING_IMAGE, true);
+			cal_delta += atomic_load(&ctx->q->cal_save_count) - rcal_before;
+			if (rc == GOODIX_QTEE_ERR_CANCELLED ||
+			    rc == GOODIX_QTEE_ERR_TEE ||
+			    rc == GOODIX_QTEE_ERR_IO ||
+			    rc == GOODIX_QTEE_ERR_NOMEM) {
+				pthread_mutex_unlock(&ctx->io_lock);
+				return rc;
+			}
+
+			memcpy(&hdr, buf, sizeof(hdr));
+			too_fast = buf[0x78];
+			memcpy(&irq_type, buf + 0x6c, sizeof(irq_type));
+			memcpy(&gid, buf + 0x80, sizeof(gid));
+			memcpy(&fid, buf + 0x84, sizeof(fid));
+			ta_err = ctx->last_ta_errno;
+
+			QTEE_LOG_DBG(ctx->q,
+				     "auth retry %d/%d seq=%llu irq_type=0x%x ta=%d mode=%u op=%u rst=%u cal_delta=%u gid=%u fid=%u fast=%u",
+				     match_retries, GF_AUTH_MAX_MATCH_RETRIES,
+				     (unsigned long long)irq_seq, irq_type, ta_err,
+				     hdr.mode, hdr.operation, hdr.reset_flag, cal_delta,
+				     gid, fid, too_fast);
+		}
+		if (match_retries > 0) {
+			QTEE_LOG_ERR("auth MATCH_FAIL_AND_RETRY resolved after %d retries (seq=%llu irq=0x%x ta=%d mode=%u op=%u rst=%u gid=%u fid=%u fast=%u)",
+				     match_retries, (unsigned long long)irq_seq, irq_type,
+				     ta_err, hdr.mode, hdr.operation, hdr.reset_flag,
+				     gid, fid, too_fast);
+		}
+
+		bool did_reset = (hdr.reset_flag == 1);
+		if (did_reset) {
+			(void)gf_service_post_reset_irq_locked(ctx, 150);
+			memcpy(&hdr, buf, sizeof(hdr));
+		}
+
+		bool has_image = (irq_type & (GF_IRQ_IMAGE_MASK | GF_IRQ_ONE_FRAME_DONE_MASK)) != 0;
+		if (irq_type & GF_IRQ_FINGER_DOWN_MASK)
+			saw_finger_down = true;
+
+		bool auth_hdr_ok = gf_is_auth_op(hdr.operation) && (hdr.mode == GF_MODE_IMAGE);
+		bool fdt_reverse = (irq_type & GF_IRQ_FDT_REVERSE_MASK) && !has_image;
+		bool reset_or_esd = did_reset || ((irq_type & (GF_IRQ_RESET_MASK | GF_IRQ_ESD_MASK)) != 0);
+		bool stripped_zero = (irq_type == 0U && ta_err == GF_SUCCESS && !too_fast);
+		bool unexpected_up = (!has_image && (irq_type & GF_IRQ_FINGER_UP_MASK) &&
+				      !saw_finger_down && match_retries == 0 &&
+				      ta_err == GF_SUCCESS && !too_fast);
+		bool mid_auth_cal = (!has_image && cal_delta > 0U && match_retries == 0 &&
+				     ta_err == GF_SUCCESS && !too_fast);
+
+		/*
+		 * Trap-escape & recovery handler:
+		 *  - FDT_REVERSE (0x4000), stripped irq_type==0 (0x6b1a4 <3s FINGER_UP
+		 *    strip that returns chip to cur_chip_state=4 FDT_UP), mid-auth
+		 *    gf_calibration.so rewrite (base_update_all(0) without image), or
+		 *    FINGER_UP without prior FINGER_DOWN can trap the Milan hardware in
+		 *    cur_chip_state=4 (FDT_UP) or 5 (IDLE) while hdr.operation stays
+		 *    GF_OP_AUTH_IMAGE.
+		 *  - Force a real CANCEL (SLEEP) -> AUTHENTICATE (FDT_DOWN) cycle on
+		 *    any trap signature or mode/op drop (bounded by GF_AUTH_MAX_REARMS).
+		 */
+		if (ta_err == GF_ERROR_DO_NOT_NOTIFY || reset_or_esd || fdt_reverse ||
+		    stripped_zero || unexpected_up || mid_auth_cal) {
+			bool need_rearm = fdt_reverse || stripped_zero || unexpected_up ||
+					  mid_auth_cal || !auth_hdr_ok;
+			QTEE_LOG_ERR("auth anomalous IRQ seq=%llu irq=0x%x ta=%d mode=%u op=%u rst=%u cal_delta=%u saw_down=%d rearm=%d/%d%s",
+				     (unsigned long long)irq_seq, irq_type, ta_err,
+				     hdr.mode, hdr.operation, did_reset ? 1U : hdr.reset_flag,
+				     cal_delta, saw_finger_down ? 1 : 0,
+				     rearm_count, GF_AUTH_MAX_REARMS,
+				     need_rearm ? " -> rearming" : "");
+
+			if (need_rearm) {
+				if (rearm_count >= GF_AUTH_MAX_REARMS) {
+					QTEE_LOG_ERR("auth re-arm limit (%d) exceeded; aborting wait",
+						     GF_AUTH_MAX_REARMS);
+					pthread_mutex_unlock(&ctx->io_lock);
+					return GOODIX_QTEE_ERR_HW_BROKEN;
+				}
+				rearm_count++;
+				int rrc = gf_rearm_authenticate_locked(ctx);
+				if (rrc != GOODIX_QTEE_OK) {
+					QTEE_LOG_ERR("auth re-arm (%d/%d) failed: %s (ta=%d [%s])",
+						     rearm_count, GF_AUTH_MAX_REARMS,
+						     goodix_qtee_strerror(rrc), ctx->last_ta_errno,
+						     goodix_qtee_ta_strerror(ctx->last_ta_errno));
+					pthread_mutex_unlock(&ctx->io_lock);
+					return rrc;
+				}
+				saw_finger_down = false;
+			}
+			pthread_mutex_unlock(&ctx->io_lock);
+			continue;
+		}
+
+		if (!has_image && ta_err == GF_SUCCESS && !too_fast) {
+			if ((irq_type & GF_IRQ_FINGER_UP_MASK) && match_retries > 0) {
+				pthread_mutex_unlock(&ctx->io_lock);
+				res->irq_type = irq_type;
+				res->ta_errno = GF_ERROR_NOT_MATCH;
+				res->matched = false;
+				res->retry = GOODIX_QTEE_RETRY_NONE;
+				return GOODIX_QTEE_OK;
+			}
+			if (irq_type & GF_IRQ_FINGER_UP_MASK)
+				saw_finger_down = false;
+			if (!auth_hdr_ok) {
+				QTEE_LOG_ERR("auth non-image IRQ dropped mode (seq=%llu irq=0x%x mode=%u op=%u saw_down=%d rearm=%d/%d)",
+					     (unsigned long long)irq_seq, irq_type,
+					     hdr.mode, hdr.operation, saw_finger_down ? 1 : 0,
+					     rearm_count, GF_AUTH_MAX_REARMS);
+				if (rearm_count >= GF_AUTH_MAX_REARMS) {
+					pthread_mutex_unlock(&ctx->io_lock);
+					return GOODIX_QTEE_ERR_HW_BROKEN;
+				}
+				rearm_count++;
+				int rrc = gf_rearm_authenticate_locked(ctx);
+				if (rrc != GOODIX_QTEE_OK) {
+					pthread_mutex_unlock(&ctx->io_lock);
+					return rrc;
+				}
+				saw_finger_down = false;
+			} else {
+				QTEE_LOG_ERR("auth non-image IRQ continuing (seq=%llu irq=0x%x mode=%u op=%u saw_down=%d)",
+					     (unsigned long long)irq_seq, irq_type,
+					     hdr.mode, hdr.operation, saw_finger_down ? 1 : 0);
 			}
 			pthread_mutex_unlock(&ctx->io_lock);
 			continue;

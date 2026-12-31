@@ -42,10 +42,15 @@ struct _FpiDeviceGoodixQtee
 {
   FpDevice           parent;
   GMutex             lock;
+  GCond              qtee_cond;
   goodix_qtee_t     *qtee;
   goodix_qtee_info_t info;
   gboolean           info_valid;
   gboolean           needs_reopen;
+  GSource           *prewarm_idle_source;
+  gboolean           prewarm_in_progress;
+  gboolean           prewarm_done;
+  gboolean           open_in_progress;
   gchar             *fp_dev_path;
   gint               nr_enroll_stages;
 };
@@ -211,6 +216,150 @@ goodixqtee_clamp_enroll_stages (uint32_t max_enroll_stages)
 }
 
 /* =========================================================================
+ * Background Boot Pre-Warm (opens & parks TA in GF_MODE_SLEEP after probe)
+ * ========================================================================= */
+typedef struct
+{
+  goodix_qtee_config_t cfg;
+  gchar               *fp_dev_copy;
+  goodix_qtee_info_t   info;
+  int                  rc;
+} PrewarmTaskData;
+
+static void
+prewarm_task_data_free (gpointer p)
+{
+  PrewarmTaskData *td = p;
+
+  g_free (td->fp_dev_copy);
+  g_free (td);
+}
+
+static void
+goodixqtee_cancel_prewarm_idle (FpiDeviceGoodixQtee *self)
+{
+  GSource *src;
+
+  g_mutex_lock (&self->lock);
+  src = g_steal_pointer (&self->prewarm_idle_source);
+  g_mutex_unlock (&self->lock);
+
+  if (src)
+    {
+      g_source_destroy (src);
+      g_source_unref (src);
+    }
+}
+
+static void
+prewarm_thread_func (GTask        *task,
+                     gpointer      source_object,
+                     gpointer      task_data,
+                     GCancellable *cancellable G_GNUC_UNUSED)
+{
+  FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (source_object);
+  PrewarmTaskData *td = task_data;
+  goodix_qtee_t *qtee = NULL;
+  goodix_qtee_info_t info;
+  int rc;
+
+  memset (&info, 0, sizeof (info));
+
+  rc = goodix_qtee_open (&td->cfg, &qtee);
+  if (rc == GOODIX_QTEE_OK && qtee != NULL)
+    {
+      int suspend_rc;
+
+      (void) goodix_qtee_get_info (qtee, &info);
+      suspend_rc = goodix_qtee_suspend_idle (qtee);
+      if (suspend_rc != GOODIX_QTEE_OK)
+        {
+          goodix_qtee_close (qtee);
+          qtee = NULL;
+          rc = suspend_rc;
+        }
+    }
+
+  g_mutex_lock (&self->lock);
+  if (rc == GOODIX_QTEE_OK && qtee != NULL && self->qtee == NULL)
+    {
+      self->qtee = qtee;
+      self->info = info;
+      self->info_valid = TRUE;
+      self->needs_reopen = FALSE;
+      qtee = NULL;
+    }
+  self->prewarm_in_progress = FALSE;
+  g_cond_broadcast (&self->qtee_cond);
+  g_mutex_unlock (&self->lock);
+
+  if (qtee != NULL)
+    goodix_qtee_close (qtee);
+
+  td->rc = rc;
+  td->info = info;
+  g_task_return_boolean (task, rc == GOODIX_QTEE_OK);
+}
+
+static void
+prewarm_task_done (GObject      *source_object G_GNUC_UNUSED,
+                   GAsyncResult *res,
+                   gpointer      user_data G_GNUC_UNUSED)
+{
+  PrewarmTaskData *td = g_task_get_task_data (G_TASK (res));
+
+  if (td->rc == GOODIX_QTEE_OK)
+    {
+      g_message ("goodixqtee: boot pre-warm complete (%s, chip_type=0x%x, ta=%s); parked in GF_MODE_SLEEP",
+                 td->info.chip_name[0] ? td->info.chip_name : "goodixfp64",
+                 td->info.chip_type,
+                 td->info.ta_version);
+    }
+  else
+    {
+      fp_warn ("goodixqtee: boot pre-warm failed: rc=%d (%s); will cold-open on first claim",
+               td->rc, goodix_qtee_strerror (td->rc));
+    }
+}
+
+static gboolean
+prewarm_idle_cb (gpointer user_data)
+{
+  FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (user_data);
+  GSource *src = NULL;
+  PrewarmTaskData *td;
+  g_autoptr(GTask) task = NULL;
+
+  g_mutex_lock (&self->lock);
+  src = g_steal_pointer (&self->prewarm_idle_source);
+  if (self->qtee != NULL || self->open_in_progress ||
+      self->prewarm_in_progress || self->prewarm_done)
+    {
+      g_mutex_unlock (&self->lock);
+      if (src)
+        g_source_unref (src);
+      return G_SOURCE_REMOVE;
+    }
+  self->prewarm_in_progress = TRUE;
+  self->prewarm_done = TRUE;
+  g_mutex_unlock (&self->lock);
+
+  if (src)
+    g_source_unref (src);
+
+  td = g_new0 (PrewarmTaskData, 1);
+  td->fp_dev_copy = g_strdup (self->fp_dev_path ? self->fp_dev_path : GOODIX_QTEE_DEFAULT_FP_DEV);
+  goodixqtee_init_config (self, &td->cfg);
+  td->cfg.fp_dev = td->fp_dev_copy;
+
+  task = g_task_new (self, NULL, prewarm_task_done, NULL);
+  g_task_set_task_data (task, td, prewarm_task_data_free);
+  g_task_run_in_thread (task, prewarm_thread_func);
+
+  return G_SOURCE_REMOVE;
+}
+
+/* =========================================================================
  * Probe (lightweight — does NOT power up sensor or invoke QTEE TA)
  * ========================================================================= */
 static void
@@ -218,6 +367,7 @@ dev_probe (FpDevice *dev)
 {
   FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (dev);
   const gchar *misc_path;
+  const gchar *no_prewarm;
 
   misc_path = (const gchar *) fpi_device_get_udev_data (dev, FPI_DEVICE_UDEV_SUBTYPE_MISC);
   g_free (self->fp_dev_path);
@@ -261,6 +411,27 @@ dev_probe (FpDevice *dev)
            GOODIX_QTEE_DEFAULT_TEE_DEV,
            self->nr_enroll_stages);
 
+  /*
+   * Schedule a background pre-warm after probe completes so cold TA load and
+   * unobstructed FDT/image calibration happen immediately at boot (when no
+   * finger is pressing the power button) and park cleanly in GF_MODE_SLEEP.
+   */
+  no_prewarm = g_getenv ("GOODIXQTEE_NO_PREWARM");
+  if (!no_prewarm || no_prewarm[0] == '\0' || g_strcmp0 (no_prewarm, "0") == 0)
+    {
+      GSource *src = g_idle_source_new ();
+
+      g_source_set_callback (src, prewarm_idle_cb, self, NULL);
+      g_mutex_lock (&self->lock);
+      if (!self->prewarm_done && !self->prewarm_in_progress && !self->prewarm_idle_source)
+        {
+          self->prewarm_idle_source = g_source_ref (src);
+          g_source_attach (src, g_main_context_get_thread_default ());
+        }
+      g_mutex_unlock (&self->lock);
+      g_source_unref (src);
+    }
+
   fpi_device_probe_complete (dev, GOODIXQTEE_DEVICE_ID, GOODIXQTEE_DEVICE_NAME, NULL);
 }
 
@@ -292,11 +463,24 @@ open_task_data_free (gpointer p)
 
 static void
 open_thread_func (GTask        *task,
-                  gpointer      source_object G_GNUC_UNUSED,
+                  gpointer      source_object,
                   gpointer      task_data,
                   GCancellable *cancellable G_GNUC_UNUSED)
 {
+  FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (source_object);
   OpenTaskData *td = task_data;
+
+  /* Wait for any in-flight boot pre-warm off the main thread and adopt its handle. */
+  g_mutex_lock (&self->lock);
+  while (self->prewarm_in_progress)
+    g_cond_wait (&self->qtee_cond, &self->lock);
+  if (td->qtee == NULL && self->qtee != NULL)
+    {
+      td->qtee = g_steal_pointer (&self->qtee);
+      td->needs_reopen = td->needs_reopen || self->needs_reopen;
+      self->needs_reopen = FALSE;
+    }
+  g_mutex_unlock (&self->lock);
 
   if (td->qtee != NULL)
     {
@@ -360,6 +544,10 @@ open_task_done (GObject      *source_object,
 
   if (td->rc != GOODIX_QTEE_OK || td->qtee == NULL)
     {
+      g_mutex_lock (&self->lock);
+      self->open_in_progress = FALSE;
+      g_mutex_unlock (&self->lock);
+
       fp_warn ("goodix_qtee_open failed: rc=%d (%s)",
                td->rc, goodix_qtee_strerror (td->rc));
       GError *err = goodixqtee_status_to_gerror (td->rc, td->ta_errno, "open");
@@ -373,6 +561,7 @@ open_task_done (GObject      *source_object,
   self->info = td->info;
   self->info_valid = TRUE;
   self->needs_reopen = FALSE;
+  self->open_in_progress = FALSE;
   g_mutex_unlock (&self->lock);
 
   self->nr_enroll_stages = goodixqtee_clamp_enroll_stages (td->info.max_enroll_stages);
@@ -402,11 +591,18 @@ dev_open (FpDevice *dev)
   OpenTaskData *td;
   g_autoptr(GTask) task = NULL;
 
+  goodixqtee_cancel_prewarm_idle (self);
+
   td = g_new0 (OpenTaskData, 1);
   g_mutex_lock (&self->lock);
-  td->qtee = g_steal_pointer (&self->qtee);
-  td->needs_reopen = self->needs_reopen;
-  self->needs_reopen = FALSE;
+  self->open_in_progress = TRUE;
+  self->prewarm_done = TRUE;
+  if (!self->prewarm_in_progress)
+    {
+      td->qtee = g_steal_pointer (&self->qtee);
+      td->needs_reopen = self->needs_reopen;
+      self->needs_reopen = FALSE;
+    }
   g_mutex_unlock (&self->lock);
 
   td->fp_dev_copy = g_strdup (self->fp_dev_path ? self->fp_dev_path : GOODIX_QTEE_DEFAULT_FP_DEV);
@@ -703,6 +899,8 @@ typedef struct
   goodix_qtee_auth_result_t result;
   int                       rc;
   int32_t                   ta_errno;
+  int                       cancel_rc;
+  int32_t                   cancel_ta_errno;
 } IdentifyTaskData;
 
 static void
@@ -764,7 +962,9 @@ identify_thread_func (GTask        *task,
    */
   if (cancellable && g_cancellable_is_cancelled (cancellable))
     {
-      goodix_qtee_auth_cancel (td->qtee);
+      td->cancel_rc = goodix_qtee_auth_cancel (td->qtee);
+      if (td->cancel_rc != GOODIX_QTEE_OK)
+        td->cancel_ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
       td->rc = GOODIX_QTEE_ERR_CANCELLED;
       g_task_return_boolean (task, FALSE);
       return;
@@ -781,7 +981,9 @@ identify_thread_func (GTask        *task,
   if (td->rc == GOODIX_QTEE_ERR_CANCELLED ||
       (cancellable && g_cancellable_is_cancelled (cancellable)))
     {
-      goodix_qtee_auth_cancel (td->qtee);
+      td->cancel_rc = goodix_qtee_auth_cancel (td->qtee);
+      if (td->cancel_rc != GOODIX_QTEE_OK)
+        td->cancel_ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
       td->rc = GOODIX_QTEE_ERR_CANCELLED;
       g_task_return_boolean (task, FALSE);
       return;
@@ -793,7 +995,9 @@ identify_thread_func (GTask        *task,
       fp_warn ("goodix_qtee_auth_wait failed: rc=%d (%s) ta=%d (%s)",
                td->rc, goodix_qtee_strerror (td->rc),
                td->ta_errno, goodix_qtee_ta_strerror (td->ta_errno));
-      goodix_qtee_auth_cancel (td->qtee);
+      td->cancel_rc = goodix_qtee_auth_cancel (td->qtee);
+      if (td->cancel_rc != GOODIX_QTEE_OK)
+        td->cancel_ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
       g_task_return_boolean (task, FALSE);
       return;
     }
@@ -803,7 +1007,11 @@ identify_thread_func (GTask        *task,
    * ensure TA leaves AUTHENTICATE mode before libfprint completes this action.
    */
   if (!td->result.matched)
-    goodix_qtee_auth_cancel (td->qtee);
+    {
+      td->cancel_rc = goodix_qtee_auth_cancel (td->qtee);
+      if (td->cancel_rc != GOODIX_QTEE_OK)
+        td->cancel_ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
+    }
 
   g_task_return_boolean (task, TRUE);
 }
@@ -820,6 +1028,9 @@ identify_task_done (GObject      *source_object,
   fpi_device_report_finger_status_changes (dev,
                                            FP_FINGER_STATUS_NONE,
                                            FP_FINGER_STATUS_NEEDED | FP_FINGER_STATUS_PRESENT);
+
+  if (td->cancel_rc != GOODIX_QTEE_OK)
+    goodixqtee_maybe_mark_reopen (self, td->cancel_rc, td->cancel_ta_errno);
 
   if (td->rc != GOODIX_QTEE_OK)
     {
@@ -912,6 +1123,8 @@ typedef struct
   gboolean            duplicate;
   int                 rc;
   int32_t             ta_errno;
+  int                 cancel_rc;
+  int32_t             cancel_ta_errno;
 
   /* Synchronization for ordered main-thread progress dispatch */
   GMutex              prog_mu;
@@ -1014,7 +1227,9 @@ enroll_thread_func (GTask        *task,
   if (cancellable && g_cancellable_is_cancelled (cancellable))
     {
       td->rc = GOODIX_QTEE_ERR_CANCELLED;
-      goodix_qtee_enroll_cancel (td->qtee);
+      td->cancel_rc = goodix_qtee_enroll_cancel (td->qtee);
+      if (td->cancel_rc != GOODIX_QTEE_OK)
+        td->cancel_ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
       g_task_return_boolean (task, FALSE);
       return;
     }
@@ -1095,7 +1310,11 @@ enroll_thread_func (GTask        *task,
     g_cancellable_release_fd (cancellable);
 
   if (started)
-    goodix_qtee_enroll_cancel (td->qtee);
+    {
+      td->cancel_rc = goodix_qtee_enroll_cancel (td->qtee);
+      if (td->cancel_rc != GOODIX_QTEE_OK)
+        td->cancel_ta_errno = goodix_qtee_get_last_ta_errno (td->qtee);
+    }
 
   g_task_return_boolean (task, td->rc == GOODIX_QTEE_OK);
 }
@@ -1115,6 +1334,9 @@ enroll_task_done (GObject      *source_object,
   fpi_device_report_finger_status_changes (dev,
                                            FP_FINGER_STATUS_NONE,
                                            FP_FINGER_STATUS_NEEDED | FP_FINGER_STATUS_PRESENT);
+
+  if (td->cancel_rc != GOODIX_QTEE_OK)
+    goodixqtee_maybe_mark_reopen (self, td->cancel_rc, td->cancel_ta_errno);
 
   if (td->duplicate)
     {
@@ -1204,6 +1426,7 @@ static void
 fpi_device_goodixqtee_init (FpiDeviceGoodixQtee *self)
 {
   g_mutex_init (&self->lock);
+  g_cond_init (&self->qtee_cond);
   self->nr_enroll_stages = GOODIXQTEE_DEFAULT_ENROLL_STAGES;
 }
 
@@ -1211,6 +1434,8 @@ static void
 fpi_device_goodixqtee_finalize (GObject *object)
 {
   FpiDeviceGoodixQtee *self = FPI_DEVICE_GOODIXQTEE (object);
+
+  goodixqtee_cancel_prewarm_idle (self);
 
   g_mutex_lock (&self->lock);
   if (self->qtee)
@@ -1222,6 +1447,7 @@ fpi_device_goodixqtee_finalize (GObject *object)
   g_mutex_unlock (&self->lock);
 
   g_clear_pointer (&self->fp_dev_path, g_free);
+  g_cond_clear (&self->qtee_cond);
   g_mutex_clear (&self->lock);
 
   G_OBJECT_CLASS (fpi_device_goodixqtee_parent_class)->finalize (object);
